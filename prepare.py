@@ -7,7 +7,7 @@ def prepare_data():
     
     # Optional: Drop columns that are pure noise/IDs before the AI even sees them
     # click_id and user_id will just cause the model to overfit. 
-    df = df.drop(columns=['click_id', 'user_id'])
+    df = df.drop(columns=['click_id', 'user_id', 'bot_likelihood_score'])
     
     # Step 1: Split off 80% for Training
     train_df, temp_df = train_test_split(df, test_size=0.2, random_state=42, stratify=df['is_fraudulent'])

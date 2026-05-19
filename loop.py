@@ -87,6 +87,9 @@ def run_loop():
                     print("💾 Committing new high score to Git...")
                     subprocess.run(["git", "add", "train.py"], capture_output=True)
                     subprocess.run(["git", "commit", "-m", f"auto-research: improved F1 score to {score:.4f}"], capture_output=True)
+                    if score >= 1.0:
+                        print("\n🏆 Perfect score of 1.0 achieved! Exiting autonomous loop to prevent token waste.")
+                        break
                     feedback = f"Success! The score improved to {score}. Explain your strategy to push the score even higher and provide the new script in a ```python block."
                 else:
                     print(f"📉 Score dropped to {score}.")
