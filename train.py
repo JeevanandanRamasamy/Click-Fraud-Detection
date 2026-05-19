@@ -1,124 +1,118 @@
 import pandas as pd
 import numpy as np
 from lightgbm import LGBMClassifier
-from sklearn.preprocessing import OneHotEncoder
 from sklearn.metrics import f1_score
-from sklearn.pipeline import Pipeline
-from sklearn.compose import ColumnTransformer
-import warnings
-import traceback
-warnings.filterwarnings('ignore')
+from sklearn.preprocessing import LabelEncoder
 
-try:
-    # Load data
-    train_df = pd.read_csv('train_split.csv')
-    val_df = pd.read_csv('val_split.csv')
+# ── 1. Load data ──────────────────────────────────────────────────────────────
+train_df = pd.read_csv("train_split.csv")
+val_df   = pd.read_csv("val_split.csv")
 
-    target_col = 'is_fraudulent'
+target = "is_fraudulent"
 
-    def preprocess(df):
-        df = df.copy()
-        df['timestamp'] = pd.to_datetime(df['timestamp'], errors='coerce')
-        df['hour'] = df['timestamp'].dt.hour
-        df['day_of_week'] = df['timestamp'].dt.dayofweek
-        df['day_of_month'] = df['timestamp'].dt.day
-        df['month'] = df['timestamp'].dt.month
-        df = df.drop(columns=['timestamp'])
-        return df
+# ── 2. Feature engineering ────────────────────────────────────────────────────
+def engineer_features(df):
+    df = df.copy()
+    
+    # Parse timestamp
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["hour"]         = df["timestamp"].dt.hour
+    df["day_of_week"]  = df["timestamp"].dt.dayofweek
+    df["day_of_month"] = df["timestamp"].dt.day
+    df["month"]        = df["timestamp"].dt.month
+    df.drop(columns=["timestamp"], inplace=True)
+    
+    return df
 
-    train_df = preprocess(train_df)
-    val_df = preprocess(val_df)
+train_df = engineer_features(train_df)
+val_df   = engineer_features(val_df)
 
-    # Separate features and target
-    X_train = train_df.drop(columns=[target_col])
-    y_train = train_df[target_col]
-    X_val = val_df.drop(columns=[target_col])
-    y_val = val_df[target_col]
+# ── 3. Drop ID-like columns ───────────────────────────────────────────────────
+drop_cols = [c for c in ["id", "session_id", "user_id", "click_id"] if c in train_df.columns]
+train_df.drop(columns=drop_cols, inplace=True)
+val_df.drop(columns=drop_cols, inplace=True)
 
-    # Drop high-cardinality columns
-    drop_cols = ['ip_address', 'referrer_url', 'page_url']
-    X_train = X_train.drop(columns=drop_cols, errors='ignore')
-    X_val = X_val.drop(columns=drop_cols, errors='ignore')
+# ── 4. Encode ALL remaining object/string columns ─────────────────────────────
+object_cols = train_df.select_dtypes(include=["object", "string"]).columns.tolist()
+# Remove target from this list just in case
+object_cols = [c for c in object_cols if c != target]
 
-    # Explicitly define column roles
-    categorical_cols = ['device_type', 'browser', 'operating_system', 'device_ip_reputation', 'VPN_usage', 'proxy_usage']
-    numeric_cols = ['click_duration', 'scroll_depth', 'mouse_movement', 'keystrokes_detected',
-                    'ad_position', 'click_frequency', 'time_since_last_click',
-                    'bot_likelihood_score', 'hour', 'day_of_week', 'day_of_month', 'month']
+print(f"Encoding object columns: {object_cols}")
 
-    # Only keep columns that actually exist
-    categorical_cols = [c for c in categorical_cols if c in X_train.columns]
-    numeric_cols = [c for c in numeric_cols if c in X_train.columns]
+for col in object_cols:
+    n_unique_train = train_df[col].nunique()
+    
+    # Drop extremely high-cardinality columns that are essentially unique IDs
+    # (e.g., ip_address, referrer_url, page_url with > 95% unique values)
+    cardinality_ratio = n_unique_train / len(train_df)
+    if cardinality_ratio > 0.95:
+        print(f"  Dropping high-cardinality column: {col} ({n_unique_train} unique, ratio={cardinality_ratio:.2f})")
+        train_df.drop(columns=[col], inplace=True)
+        val_df.drop(columns=[col], inplace=True)
+        continue
+    
+    # Label encode
+    le = LabelEncoder()
+    combined = pd.concat([train_df[col].astype(str), val_df[col].astype(str)])
+    le.fit(combined)
+    train_df[col] = le.transform(train_df[col].astype(str))
+    val_df[col]   = le.transform(val_df[col].astype(str))
+    print(f"  Label-encoded: {col} ({n_unique_train} unique)")
 
-    print(f"Categorical cols: {categorical_cols}")
-    print(f"Numeric cols: {numeric_cols}")
+# ── 5. Final safety check: drop any leftover non-numeric columns ──────────────
+non_numeric = train_df.select_dtypes(exclude=["number", "bool"]).columns.tolist()
+non_numeric = [c for c in non_numeric if c != target]
+if non_numeric:
+    print(f"Dropping remaining non-numeric columns: {non_numeric}")
+    train_df.drop(columns=non_numeric, inplace=True)
+    val_df.drop(columns=non_numeric, inplace=True)
 
-    # Fill any missing values
-    for col in numeric_cols:
-        X_train[col] = pd.to_numeric(X_train[col], errors='coerce').fillna(0)
-        X_val[col] = pd.to_numeric(X_val[col], errors='coerce').fillna(0)
-    for col in categorical_cols:
-        X_train[col] = X_train[col].astype(str).fillna('missing')
-        X_val[col] = X_val[col].astype(str).fillna('missing')
+# ── 6. Split features / target ────────────────────────────────────────────────
+X_train = train_df.drop(columns=[target])
+y_train = train_df[target]
 
-    # Compute class weight ratio
-    neg = (y_train == 0).sum()
-    pos = (y_train == 1).sum()
-    scale_pos_weight = neg / pos
-    print(f"Class distribution - Negative: {neg}, Positive: {pos}, Scale pos weight: {scale_pos_weight:.2f}")
+X_val = val_df.drop(columns=[target])
+y_val = val_df[target]
 
-    # Preprocessor
-    preprocessor = ColumnTransformer(transformers=[
-        ('cat', OneHotEncoder(handle_unknown='ignore', sparse_output=False), categorical_cols),
-        ('num', 'passthrough', numeric_cols)
-    ])
+print(f"Training shape: {X_train.shape}, Val shape: {X_val.shape}")
+print(f"Features: {list(X_train.columns)}")
 
-    # LightGBM model
-    lgbm = LGBMClassifier(
-        n_estimators=300,
-        learning_rate=0.05,
-        num_leaves=63,
-        max_depth=-1,
-        scale_pos_weight=scale_pos_weight,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        min_child_samples=20,
-        reg_alpha=0.1,
-        reg_lambda=0.1,
-        random_state=42,
-        n_jobs=-1,
-        verbose=-1
-    )
+# ── 7. Train LightGBM ─────────────────────────────────────────────────────────
+model = LGBMClassifier(
+    n_estimators=500,
+    learning_rate=0.05,
+    num_leaves=63,
+    max_depth=-1,
+    min_child_samples=20,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    reg_alpha=0.1,
+    reg_lambda=0.1,
+    class_weight="balanced",   # handle class imbalance
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1
+)
 
-    # Build pipeline
-    pipeline = Pipeline(steps=[
-        ('preprocessor', preprocessor),
-        ('classifier', lgbm)
-    ])
+model.fit(
+    X_train, y_train,
+    eval_set=[(X_val, y_val)],
+)
 
-    print("Starting training...")
-    pipeline.fit(X_train, y_train)
-    print("Training complete.")
+# ── 8. Predict & evaluate ─────────────────────────────────────────────────────
+y_pred_proba = model.predict_proba(X_val)[:, 1]
 
-    # Predict probabilities
-    print("Running predictions...")
-    y_prob = pipeline.predict_proba(X_val)[:, 1]
-    print("Predictions complete.")
+# Tune threshold to maximise F1 on validation
+best_f1, best_thresh = 0.0, 0.5
+for thresh in np.arange(0.1, 0.9, 0.01):
+    preds = (y_pred_proba >= thresh).astype(int)
+    f1 = f1_score(y_val, preds, zero_division=0)
+    if f1 > best_f1:
+        best_f1 = f1
+        best_thresh = thresh
 
-    # Threshold tuning for best F1
-    best_f1 = 0.0
-    best_thresh = 0.5
-    for thresh in np.arange(0.1, 0.9, 0.01):
-        y_pred = (y_prob >= thresh).astype(int)
-        f1 = f1_score(y_val, y_pred, zero_division=0)
-        if f1 > best_f1:
-            best_f1 = f1
-            best_thresh = thresh
+y_pred = (y_pred_proba >= best_thresh).astype(int)
+val_f1 = f1_score(y_val, y_pred, zero_division=0)
 
-    print(f"Best threshold: {best_thresh:.2f}")
-    print("Validation F1 Score: " + str(round(best_f1, 4)))
-
-except Exception as e:
-    print("ERROR OCCURRED:")
-    traceback.print_exc()
-    print("Validation F1 Score: 0.0")
+print(f"Best threshold: {best_thresh:.2f}")
+print(f"Validation F1 Score: {val_f1:.4f}")
