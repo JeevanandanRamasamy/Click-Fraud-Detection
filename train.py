@@ -1,84 +1,96 @@
 import pandas as pd
 import numpy as np
-from lightgbm import LGBMClassifier
+from sklearn.preprocessing import OneHotEncoder
 from sklearn.metrics import f1_score
-from sklearn.preprocessing import LabelEncoder
+from sklearn.compose import ColumnTransformer
+import lightgbm as lgb
+import warnings
+warnings.filterwarnings('ignore')
 
-# ── 1. Load data ──────────────────────────────────────────────────────────────
-train_df = pd.read_csv("train_split.csv")
-val_df   = pd.read_csv("val_split.csv")
+# Load data
+train_df = pd.read_csv('train_split.csv')
+val_df   = pd.read_csv('val_split.csv')
 
-target = "is_fraudulent"
+# ── Feature Engineering ───────────────────────────────────────────────────────
 
-# ── 2. Feature engineering ────────────────────────────────────────────────────
 def engineer_features(df):
     df = df.copy()
-    
     # Parse timestamp
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    df["hour"]         = df["timestamp"].dt.hour
-    df["day_of_week"]  = df["timestamp"].dt.dayofweek
-    df["day_of_month"] = df["timestamp"].dt.day
-    df["month"]        = df["timestamp"].dt.month
-    df.drop(columns=["timestamp"], inplace=True)
-    
+    df['timestamp'] = pd.to_datetime(df['timestamp'], errors='coerce')
+    df['hour']         = df['timestamp'].dt.hour
+    df['day_of_week']  = df['timestamp'].dt.dayofweek
+    df['day_of_month'] = df['timestamp'].dt.day
+    df['month']        = df['timestamp'].dt.month
+    df['minute']       = df['timestamp'].dt.minute
+    df = df.drop(columns=['timestamp'], errors='ignore')
     return df
 
 train_df = engineer_features(train_df)
 val_df   = engineer_features(val_df)
 
-# ── 3. Drop ID-like columns ───────────────────────────────────────────────────
-drop_cols = [c for c in ["id", "session_id", "user_id", "click_id"] if c in train_df.columns]
-train_df.drop(columns=drop_cols, inplace=True)
-val_df.drop(columns=drop_cols, inplace=True)
+# ── Inspect columns ───────────────────────────────────────────────────────────
 
-# ── 4. Encode ALL remaining object/string columns ─────────────────────────────
-object_cols = train_df.select_dtypes(include=["object", "string"]).columns.tolist()
-# Remove target from this list just in case
-object_cols = [c for c in object_cols if c != target]
+TARGET = 'is_fraudulent'
 
-print(f"Encoding object columns: {object_cols}")
+X_train = train_df.drop(columns=[TARGET], errors='ignore')
+y_train = train_df[TARGET]
 
-for col in object_cols:
-    n_unique_train = train_df[col].nunique()
-    
-    # Drop extremely high-cardinality columns that are essentially unique IDs
-    # (e.g., ip_address, referrer_url, page_url with > 95% unique values)
-    cardinality_ratio = n_unique_train / len(train_df)
-    if cardinality_ratio > 0.95:
-        print(f"  Dropping high-cardinality column: {col} ({n_unique_train} unique, ratio={cardinality_ratio:.2f})")
-        train_df.drop(columns=[col], inplace=True)
-        val_df.drop(columns=[col], inplace=True)
-        continue
-    
-    # Label encode
-    le = LabelEncoder()
-    combined = pd.concat([train_df[col].astype(str), val_df[col].astype(str)])
-    le.fit(combined)
-    train_df[col] = le.transform(train_df[col].astype(str))
-    val_df[col]   = le.transform(val_df[col].astype(str))
-    print(f"  Label-encoded: {col} ({n_unique_train} unique)")
+X_val = val_df.drop(columns=[TARGET], errors='ignore')
+y_val = val_df[TARGET]
 
-# ── 5. Final safety check: drop any leftover non-numeric columns ──────────────
-non_numeric = train_df.select_dtypes(exclude=["number", "bool"]).columns.tolist()
-non_numeric = [c for c in non_numeric if c != target]
-if non_numeric:
-    print(f"Dropping remaining non-numeric columns: {non_numeric}")
-    train_df.drop(columns=non_numeric, inplace=True)
-    val_df.drop(columns=non_numeric, inplace=True)
+# Print column dtypes to understand what we have
+print("Column dtypes:")
+print(X_train.dtypes)
+print("\nSample string columns:")
+str_cols = X_train.select_dtypes(include=['object']).columns.tolist()
+print(str_cols)
+for col in str_cols:
+    print(f"  {col}: {X_train[col].nunique()} unique values | sample: {X_train[col].iloc[0]}")
 
-# ── 6. Split features / target ────────────────────────────────────────────────
-X_train = train_df.drop(columns=[target])
-y_train = train_df[target]
+# ── Column Classification ─────────────────────────────────────────────────────
 
-X_val = val_df.drop(columns=[target])
-y_val = val_df[target]
+# Known high-cardinality columns to drop (IPs, user IDs, session IDs, etc.)
+HIGH_CARDINALITY_THRESHOLD = 500  # drop object cols with too many unique values
 
-print(f"Training shape: {X_train.shape}, Val shape: {X_val.shape}")
-print(f"Features: {list(X_train.columns)}")
+string_cols = X_train.select_dtypes(include=['object']).columns.tolist()
 
-# ── 7. Train LightGBM ─────────────────────────────────────────────────────────
-model = LGBMClassifier(
+low_card_cat_cols = []
+high_card_drop_cols = []
+
+for col in string_cols:
+    n_unique = X_train[col].nunique()
+    if n_unique > HIGH_CARDINALITY_THRESHOLD:
+        high_card_drop_cols.append(col)
+        print(f"Dropping high-cardinality column: {col} ({n_unique} unique values)")
+    else:
+        low_card_cat_cols.append(col)
+
+# Drop high-cardinality string columns from both sets
+X_train = X_train.drop(columns=high_card_drop_cols, errors='ignore')
+X_val   = X_val.drop(columns=high_card_drop_cols, errors='ignore')
+
+# Now re-identify numeric and categorical columns
+numeric_cols     = X_train.select_dtypes(exclude=['object']).columns.tolist()
+categorical_cols = X_train.select_dtypes(include=['object']).columns.tolist()
+
+print(f"\nNumeric cols ({len(numeric_cols)}): {numeric_cols}")
+print(f"Categorical cols ({len(categorical_cols)}): {categorical_cols}")
+
+# ── Preprocessing ─────────────────────────────────────────────────────────────
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('num', 'passthrough', numeric_cols),
+        ('cat', OneHotEncoder(handle_unknown='ignore', sparse_output=False), categorical_cols),
+    ]
+)
+
+X_train_proc = preprocessor.fit_transform(X_train)
+X_val_proc   = preprocessor.transform(X_val)
+
+# ── Model: LightGBM ───────────────────────────────────────────────────────────
+
+model = lgb.LGBMClassifier(
     n_estimators=500,
     learning_rate=0.05,
     num_leaves=63,
@@ -88,31 +100,34 @@ model = LGBMClassifier(
     colsample_bytree=0.8,
     reg_alpha=0.1,
     reg_lambda=0.1,
-    class_weight="balanced",   # handle class imbalance
+    is_unbalance=True,
     random_state=42,
     n_jobs=-1,
-    verbose=-1
+    verbose=-1,
 )
 
 model.fit(
-    X_train, y_train,
-    eval_set=[(X_val, y_val)],
+    X_train_proc, y_train,
+    eval_set=[(X_val_proc, y_val)],
+    callbacks=[
+        lgb.early_stopping(50, verbose=False),
+        lgb.log_evaluation(period=-1),
+    ],
 )
 
-# ── 8. Predict & evaluate ─────────────────────────────────────────────────────
-y_pred_proba = model.predict_proba(X_val)[:, 1]
+# ── Threshold Tuning ──────────────────────────────────────────────────────────
 
-# Tune threshold to maximise F1 on validation
-best_f1, best_thresh = 0.0, 0.5
-for thresh in np.arange(0.1, 0.9, 0.01):
-    preds = (y_pred_proba >= thresh).astype(int)
-    f1 = f1_score(y_val, preds, zero_division=0)
-    if f1 > best_f1:
-        best_f1 = f1
+val_probs = model.predict_proba(X_val_proc)[:, 1]
+
+best_f1     = 0.0
+best_thresh = 0.5
+
+for thresh in np.linspace(0.01, 0.99, 199):
+    preds = (val_probs >= thresh).astype(int)
+    score = f1_score(y_val, preds, zero_division=0)
+    if score > best_f1:
+        best_f1     = score
         best_thresh = thresh
 
-y_pred = (y_pred_proba >= best_thresh).astype(int)
-val_f1 = f1_score(y_val, y_pred, zero_division=0)
-
-print(f"Best threshold: {best_thresh:.2f}")
-print(f"Validation F1 Score: {val_f1:.4f}")
+print(f"Best threshold: {best_thresh:.3f}")
+print(f"Validation F1 Score: {best_f1:.4f}")
