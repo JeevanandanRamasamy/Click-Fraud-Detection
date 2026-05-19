@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 # Configuration
 PYTHON_EXEC = "/opt/miniconda3/envs/myenv/bin/python" 
 ITERATIONS = 10
-BEST_SCORE = 0.0
+BEST_SCORE = 0.4087
 
 # Pricing for Claude 3.5 Sonnet
 INPUT_COST_PER_M = 3.00
@@ -25,7 +25,7 @@ def run_loop():
         system_prompt = f.read()
 
     messages = [
-        {"role": "user", "content": f"Write the first version of train.py to establish a baseline F1 score. The current best is {BEST_SCORE}. First, briefly explain your thought process and what you are changing. Then, provide the complete new script inside a single ```python code block."}
+        {"role": "user", "content": f"Write the next iteration of train.py to beat the current best F1 score of {BEST_SCORE}. \n\nTo push the score higher, you must focus on advanced feature engineering for behavioral data:\n1. Engineer deep interaction features (e.g., velocity, ratios like keystrokes_per_second, mouse_to_scroll_ratio).\n2. Aggressively handle the class imbalance using techniques like SMOTE, class_weight tuning, or undersampling.\n3. Drop 'ip_address', 'referrer_url', and 'page_url' entirely to avoid high-cardinality explosions.\n\nEnsure your script prints the detailed evaluation report (Precision, Recall, TNR, FPR, Confusion Matrix) before printing the final F1 score, as outlined in the rules. First, briefly explain your thought process. Then, provide the complete new script inside a single ```python code block."}
     ]
 
     for i in range(1, ITERATIONS + 1):

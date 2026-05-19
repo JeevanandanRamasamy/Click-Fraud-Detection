@@ -15,5 +15,7 @@ The dataset contains behavioral analytics:
 3. You are strictly forbidden from reading or referencing `test_split.csv`.
 4. Use scikit-learn, xgboost, lightgbm, or catboost to build the classification pipeline. Do not use PyTorch, TensorFlow, or Keras.
 5. You MUST handle data preprocessing within your script (e.g., extracting hour/day from `timestamp`, and encoding categorical strings using OneHotEncoder, TargetEncoder, or native categorical support).
-6. The script must execute in under 60 seconds on a CPU.
-7. The script must end by printing exactly: "Validation F1 Score: [score]"
+6. You MUST evaluate and tune your threshold ONLY on the validation set.
+7. The script must execute in under 60 seconds on a CPU.
+8. The script MUST print a detailed evaluation report including Precision, Recall (TPR), Specificity (TNR), False Positive Rate (FPR), and the Confusion Matrix.
+9. The script must end by printing exactly: "Validation F1 Score: [score]"

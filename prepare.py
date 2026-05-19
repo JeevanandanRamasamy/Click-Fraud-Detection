@@ -5,14 +5,11 @@ def prepare_data():
     # Load the raw Kaggle dataset
     df = pd.read_csv('click_fraud_dataset.csv')
     
-    # Optional: Drop columns that are pure noise/IDs before the AI even sees them
-    # click_id and user_id will just cause the model to overfit. 
+    # Drop columns that are pure noise/IDs or highly correlated before the AI even sees them
     df = df.drop(columns=['click_id', 'user_id', 'bot_likelihood_score'])
     
-    # Step 1: Split off 80% for Training
+    # Split off 80% for Training and split the remaining into Validation (10%) and Test (10%)
     train_df, temp_df = train_test_split(df, test_size=0.2, random_state=42, stratify=df['is_fraudulent'])
-    
-    # Step 2: Split the remaining 20% into Validation (10%) and Test (10%)
     val_df, test_df = train_test_split(temp_df, test_size=0.5, random_state=42, stratify=temp_df['is_fraudulent'])
     
     # Save the splits
