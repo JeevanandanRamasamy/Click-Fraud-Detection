@@ -1,96 +1,95 @@
 import pandas as pd
 import numpy as np
-from sklearn.metrics import confusion_matrix
+from sklearn.metrics import confusion_matrix, precision_score, recall_score
+from sklearn.ensemble import GradientBoostingClassifier
 import lightgbm as lgb
 import warnings
 warnings.filterwarnings('ignore')
 
-def load_and_prep(path):
-    df = pd.read_csv(path)
+# Load data
+train = pd.read_csv('train_split.csv')
+val = pd.read_csv('val_split.csv')
+
+TARGET = 'is_fraudulent'
+
+def preprocess(df):
+    df = df.copy()
+    # Datetime features
+    if 'timestamp' in df.columns:
+        df['timestamp'] = pd.to_datetime(df['timestamp'], errors='coerce')
+        df['hour'] = df['timestamp'].dt.hour.fillna(-1)
+        df['dayofweek'] = df['timestamp'].dt.dayofweek.fillna(-1)
+        df['day'] = df['timestamp'].dt.day.fillna(-1)
+        df['minute'] = df['timestamp'].dt.minute.fillna(-1)
+        df = df.drop(columns=['timestamp'])
     return df
 
-def extract_datetime(df, col='timestamp'):
-    if col in df.columns:
-        dt = pd.to_datetime(df[col], errors='coerce')
-        df[col+'_hour'] = dt.dt.hour.fillna(-1).astype(int)
-        df[col+'_day'] = dt.dt.day.fillna(-1).astype(int)
-        df[col+'_dow'] = dt.dt.dayofweek.fillna(-1).astype(int)
-        df[col+'_month'] = dt.dt.month.fillna(-1).astype(int)
-        df = df.drop(columns=[col])
-    return df
+train = preprocess(train)
+val = preprocess(val)
 
-def add_behavioral_features(df):
-    eps = 1e-6
-    if 'click_duration' in df.columns and 'mouse_movement' in df.columns:
-        df['mouse_per_click'] = df['mouse_movement'] / (df['click_duration'] + eps)
-    if 'click_duration' in df.columns and 'keystrokes_detected' in df.columns:
-        df['keys_per_duration'] = df['keystrokes_detected'] / (df['click_duration'] + eps)
-    if 'scroll_depth' in df.columns and 'click_duration' in df.columns:
-        df['scroll_per_duration'] = df['scroll_depth'] / (df['click_duration'] + eps)
-    if 'mouse_movement' in df.columns and 'keystrokes_detected' in df.columns:
-        df['mouse_per_key'] = df['mouse_movement'] / (df['keystrokes_detected'] + eps)
-    if 'scroll_depth' in df.columns and 'mouse_movement' in df.columns:
-        df['scroll_per_mouse'] = df['scroll_depth'] / (df['mouse_movement'] + eps)
-    return df
+y_train = train[TARGET].astype(int)
+y_val = val[TARGET].astype(int)
+X_train = train.drop(columns=[TARGET])
+X_val = val.drop(columns=[TARGET])
 
-train = load_and_prep('train_split.csv')
-val = load_and_prep('val_split.csv')
+# Identify categorical columns
+cat_cols = [c for c in X_train.columns if X_train[c].dtype == 'object']
+num_cols = [c for c in X_train.columns if c not in cat_cols]
 
-target = 'is_fraudulent'
-y_train = train[target].astype(int)
-y_val = val[target].astype(int)
-train = train.drop(columns=[target])
-val = val.drop(columns=[target])
+# Fill numerics
+for c in num_cols:
+    X_train[c] = pd.to_numeric(X_train[c], errors='coerce')
+    X_val[c] = pd.to_numeric(X_val[c], errors='coerce')
+    med = X_train[c].median()
+    X_train[c] = X_train[c].fillna(med)
+    X_val[c] = X_val[c].fillna(med)
 
-for c in ['user_id', 'session_id', 'click_id', 'id']:
-    if c in train.columns:
-        train = train.drop(columns=[c])
-        val = val.drop(columns=[c])
+# Fill cats
+for c in cat_cols:
+    X_train[c] = X_train[c].fillna('missing').astype(str)
+    X_val[c] = X_val[c].fillna('missing').astype(str)
 
-train = extract_datetime(train)
-val = extract_datetime(val)
-
-train = add_behavioral_features(train)
-val = add_behavioral_features(val)
-
-# Identify object/string columns
-cat_cols = [c for c in train.columns if train[c].dtype == 'object']
-
-global_mean = float(y_train.mean())
+# Target encoding with smoothing + frequency encoding
+global_mean = y_train.mean()
 smoothing = 20
 
 for c in cat_cols:
-    train[c] = train[c].astype(str).fillna('NA')
-    val[c] = val[c].astype(str).fillna('NA')
+    agg = y_train.groupby(X_train[c]).agg(['mean', 'count'])
+    counts = agg['count']
+    means = agg['mean']
+    smooth = (counts * means + smoothing * global_mean) / (counts + smoothing)
+    X_train[c + '_te'] = X_train[c].map(smooth).fillna(global_mean)
+    X_val[c + '_te'] = X_val[c].map(smooth).fillna(global_mean)
     
-    freq = train[c].value_counts().to_dict()
-    train[c+'_freq'] = train[c].map(freq).fillna(0).astype(float)
-    val[c+'_freq'] = val[c].map(freq).fillna(0).astype(float)
-    
-    tmp = pd.DataFrame({'cat': train[c].values, 'y': y_train.values})
-    agg = tmp.groupby('cat')['y'].agg(['mean', 'count'])
-    smooth = ((agg['mean'] * agg['count'] + global_mean * smoothing) / (agg['count'] + smoothing)).to_dict()
-    
-    train[c] = train[c].map(smooth).astype(float)
-    val[c] = val[c].map(smooth).fillna(global_mean).astype(float)
+    freq = X_train[c].value_counts(normalize=True)
+    X_train[c + '_fe'] = X_train[c].map(freq).fillna(0)
+    X_val[c + '_fe'] = X_val[c].map(freq).fillna(0)
 
-# Ensure all columns are numeric
-for c in train.columns:
-    train[c] = pd.to_numeric(train[c], errors='coerce')
-for c in val.columns:
-    val[c] = pd.to_numeric(val[c], errors='coerce')
+# Drop original cat
+X_train = X_train.drop(columns=cat_cols)
+X_val = X_val.drop(columns=cat_cols)
 
-train = train.fillna(-999).astype(float)
-val = val.fillna(-999).astype(float)
+# Behavioral ratios
+def add_ratios(df):
+    df = df.copy()
+    if 'click_duration' in df.columns and 'mouse_movement' in df.columns:
+        df['mouse_per_click'] = df['mouse_movement'] / (df['click_duration'] + 1)
+    if 'keystrokes_detected' in df.columns and 'click_duration' in df.columns:
+        df['keys_per_click'] = df['keystrokes_detected'] / (df['click_duration'] + 1)
+    if 'scroll_depth' in df.columns and 'click_duration' in df.columns:
+        df['scroll_per_time'] = df['scroll_depth'] / (df['click_duration'] + 1)
+    if 'mouse_movement' in df.columns and 'keystrokes_detected' in df.columns:
+        df['mouse_per_key'] = df['mouse_movement'] / (df['keystrokes_detected'] + 1)
+    return df
 
-# Align columns
-val = val[train.columns]
+X_train = add_ratios(X_train)
+X_val = add_ratios(X_val)
 
+# Model
 model = lgb.LGBMClassifier(
-    n_estimators=500,
+    n_estimators=400,
     learning_rate=0.05,
     num_leaves=64,
-    max_depth=-1,
     min_child_samples=20,
     subsample=0.9,
     colsample_bytree=0.9,
@@ -98,52 +97,38 @@ model = lgb.LGBMClassifier(
     n_jobs=-1,
     verbose=-1
 )
-model.fit(train.values, y_train.values)
+model.fit(X_train, y_train)
 
-probs = model.predict_proba(val.values)[:, 1]
+probs = model.predict_proba(X_val)[:, 1]
 
-W_TN, W_TP, W_FP, W_FN = 1.0, 0.5, 2.0, 1.0
+# Threshold sweep
+W_TN, W_TP, W_FP, W_FN = 1.0, 5.0, 5.0, 1.0
+best_score = -1
+best_thr = 0.5
+best_cm = None
 
-best_score = 0.0
-best_threshold = 0.5
-best_metrics = (0, 0, 0, 0)
-
-for t in np.arange(0.05, 0.96, 0.01):
-    preds = (probs >= t).astype(int)
-    cm = confusion_matrix(y_val, preds, labels=[0,1])
+for thr in np.arange(0.10, 0.901, 0.01):
+    pred = (probs >= thr).astype(int)
+    cm = confusion_matrix(y_val, pred, labels=[0,1])
     tn, fp, fn, tp = cm.ravel()
     utility = W_TN*tn + W_TP*tp - W_FP*fp - W_FN*fn
-    max_util = W_TN*(tn+fp) + W_TP*(tp+fn)
-    score = max(0.0, utility / max_util) if max_util > 0 else 0.0
+    max_u = W_TN*(tn+fp) + W_TP*(tp+fn)
+    score = max(0.0, utility / max_u) if max_u > 0 else 0.0
     if score > best_score:
         best_score = score
-        best_threshold = t
-        best_metrics = (tn, fp, fn, tp)
+        best_thr = thr
+        best_cm = (tn, fp, fn, tp)
 
-# Also try threshold 1.01 (predict all 0)
-preds_all_zero = np.zeros_like(y_val)
-cm0 = confusion_matrix(y_val, preds_all_zero, labels=[0,1])
-tn0, fp0, fn0, tp0 = cm0.ravel()
-util0 = W_TN*tn0 + W_TP*tp0 - W_FP*fp0 - W_FN*fn0
-max_util0 = W_TN*(tn0+fp0) + W_TP*(tp0+fn0)
-score0 = max(0.0, util0 / max_util0) if max_util0 > 0 else 0.0
-if score0 > best_score:
-    best_score = score0
-    best_threshold = 1.01
-    best_metrics = (tn0, fp0, fn0, tp0)
+tn, fp, fn, tp = best_cm
+precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+tnr = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+fpr = fp / (tn + fp) if (tn + fp) > 0 else 0.0
 
-tn, fp, fn, tp = best_metrics
-precision = tp / (tp+fp) if (tp+fp) > 0 else 0.0
-recall = tp / (tp+fn) if (tp+fn) > 0 else 0.0
-tnr = tn / (tn+fp) if (tn+fp) > 0 else 0.0
-fpr = fp / (tn+fp) if (tn+fp) > 0 else 0.0
-
-print(f"Best Threshold: {best_threshold:.3f}")
+print(f"Best Threshold: {best_thr:.3f}")
+print(f"Confusion Matrix: TN={tn} FP={fp} FN={fn} TP={tp}")
 print(f"Precision: {precision:.4f}")
 print(f"Recall (TPR): {recall:.4f}")
 print(f"Specificity (TNR): {tnr:.4f}")
 print(f"False Positive Rate (FPR): {fpr:.4f}")
-print(f"Confusion Matrix:")
-print(f"  TN={tn}  FP={fp}")
-print(f"  FN={fn}  TP={tp}")
 print(f"Validation Score: {best_score}")
