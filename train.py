@@ -1,119 +1,157 @@
 import pandas as pd
 import numpy as np
-from sklearn.pipeline import Pipeline
-from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.metrics import f1_score
-from sklearn.model_selection import cross_val_score
+from sklearn.metrics import f1_score, precision_score, recall_score, confusion_matrix, classification_report
+from sklearn.ensemble import GradientBoostingClassifier
 import lightgbm as lgb
-import warnings
-warnings.filterwarnings('ignore')
 
-# ── 1. Load data ──────────────────────────────────────────────────────────────
-train_df = pd.read_csv('train_split.csv')
-val_df   = pd.read_csv('val_split.csv')
+train = pd.read_csv('train_split.csv')
+val = pd.read_csv('val_split.csv')
 
-target = 'is_fraudulent'
+TARGET = 'is_fraudulent'
+DROP_COLS = ['ip_address', 'referrer_url', 'page_url']
 
-# ── 2. Feature Engineering ────────────────────────────────────────────────────
-def engineer_features(df):
+def preprocess(df):
     df = df.copy()
-    
-    # Parse timestamp
-    df['timestamp'] = pd.to_datetime(df['timestamp'], errors='coerce')
-    df['hour']          = df['timestamp'].dt.hour
-    df['day_of_week']   = df['timestamp'].dt.dayofweek
-    df['day_of_month']  = df['timestamp'].dt.day
-    df['month']         = df['timestamp'].dt.month
-    df['is_weekend']    = (df['day_of_week'] >= 5).astype(int)
-    df['is_night']      = ((df['hour'] >= 22) | (df['hour'] <= 5)).astype(int)
-    
-    # Drop original timestamp
-    df = df.drop(columns=['timestamp'], errors='ignore')
-    
+    for c in DROP_COLS:
+        if c in df.columns:
+            df = df.drop(columns=[c])
+    if 'timestamp' in df.columns:
+        ts = pd.to_datetime(df['timestamp'], errors='coerce')
+        df['ts_hour'] = ts.dt.hour.fillna(-1).astype(int)
+        df['ts_day'] = ts.dt.day.fillna(-1).astype(int)
+        df['ts_dow'] = ts.dt.dayofweek.fillna(-1).astype(int)
+        df['ts_month'] = ts.dt.month.fillna(-1).astype(int)
+        df['ts_is_night'] = ((ts.dt.hour < 6) | (ts.dt.hour > 22)).fillna(False).astype(int)
+        df = df.drop(columns=['timestamp'])
     return df
 
-train_df = engineer_features(train_df)
-val_df   = engineer_features(val_df)
+train = preprocess(train)
+val = preprocess(val)
 
-# ── 3. Define feature sets ────────────────────────────────────────────────────
-# Drop target and any ID-like columns
-drop_cols = [target]
+y_train = train[TARGET].astype(int)
+y_val = val[TARGET].astype(int)
+X_train = train.drop(columns=[TARGET])
+X_val = val.drop(columns=[TARGET])
 
-X_train = train_df.drop(columns=drop_cols, errors='ignore')
-y_train = train_df[target]
+cat_cols = [c for c in X_train.columns if X_train[c].dtype == 'object']
+num_cols = [c for c in X_train.columns if c not in cat_cols]
 
-X_val = val_df.drop(columns=drop_cols, errors='ignore')
-y_val = val_df[target]
+# Fill NaNs
+for c in cat_cols:
+    X_train[c] = X_train[c].fillna('missing').astype(str)
+    X_val[c] = X_val[c].fillna('missing').astype(str)
 
-# Identify column types
-categorical_cols = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
-numeric_cols     = X_train.select_dtypes(include=['number']).columns.tolist()
+for c in num_cols:
+    X_train[c] = pd.to_numeric(X_train[c], errors='coerce')
+    X_val[c] = pd.to_numeric(X_val[c], errors='coerce')
+    median = X_train[c].median()
+    if pd.isna(median):
+        median = 0
+    X_train[c] = X_train[c].fillna(median)
+    X_val[c] = X_val[c].fillna(median)
 
-print(f"Categorical columns: {categorical_cols}")
-print(f"Numeric columns: {numeric_cols}")
-print(f"Train size: {len(X_train)}, Val size: {len(X_val)}")
-print(f"Fraud rate (train): {y_train.mean():.4f}")
-print(f"Fraud rate (val):   {y_val.mean():.4f}")
+# Feature engineering: behavioral interactions
+def add_interactions(df):
+    if 'click_duration' in df.columns and 'scroll_depth' in df.columns:
+        df['click_per_scroll'] = df['click_duration'] / (df['scroll_depth'] + 1e-5)
+    if 'mouse_movement' in df.columns and 'click_duration' in df.columns:
+        df['mouse_per_click'] = df['mouse_movement'] / (df['click_duration'] + 1e-5)
+    if 'keystrokes_detected' in df.columns and 'click_duration' in df.columns:
+        df['keys_per_click'] = df['keystrokes_detected'] / (df['click_duration'] + 1e-5)
+    if 'mouse_movement' in df.columns and 'scroll_depth' in df.columns:
+        df['mouse_per_scroll'] = df['mouse_movement'] / (df['scroll_depth'] + 1e-5)
+    return df
 
-# ── 4. Preprocessing ──────────────────────────────────────────────────────────
-ohe = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+X_train = add_interactions(X_train)
+X_val = add_interactions(X_val)
 
-preprocessor = ColumnTransformer(
-    transformers=[
-        ('num', StandardScaler(), numeric_cols),
-        ('cat', ohe, categorical_cols),
-    ],
-    remainder='drop'
-)
+# Native categorical support
+for c in cat_cols:
+    X_train[c] = X_train[c].astype('category')
+    # align categories
+    X_val[c] = pd.Categorical(X_val[c], categories=X_train[c].cat.categories)
 
-# ── 5. Compute class weight ───────────────────────────────────────────────────
-fraud_rate = y_train.mean()
-scale_pos_weight = (1 - fraud_rate) / fraud_rate
-print(f"scale_pos_weight: {scale_pos_weight:.2f}")
-
-# ── 6. Build Pipeline ─────────────────────────────────────────────────────────
-lgbm_model = lgb.LGBMClassifier(
-    n_estimators=500,
-    learning_rate=0.05,
-    num_leaves=63,
+# Model 1: LightGBM with category dtype
+lgbm = lgb.LGBMClassifier(
+    n_estimators=600,
+    learning_rate=0.03,
+    num_leaves=31,
     max_depth=-1,
-    min_child_samples=20,
-    subsample=0.8,
-    colsample_bytree=0.8,
-    reg_alpha=0.1,
-    reg_lambda=0.1,
-    scale_pos_weight=scale_pos_weight,
+    min_child_samples=40,
+    subsample=0.85,
+    subsample_freq=1,
+    colsample_bytree=0.85,
+    reg_alpha=0.2,
+    reg_lambda=0.2,
     random_state=42,
     n_jobs=-1,
     verbose=-1,
 )
+lgbm.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(40, verbose=False)])
+proba_lgbm = lgbm.predict_proba(X_val)[:, 1]
 
-pipeline = Pipeline([
-    ('preprocessor', preprocessor),
-    ('classifier', lgbm_model),
-])
+# Model 2: GradientBoosting (needs numeric) - encode categories as codes
+X_train_num = X_train.copy()
+X_val_num = X_val.copy()
+for c in cat_cols:
+    X_train_num[c] = X_train_num[c].cat.codes
+    X_val_num[c] = X_val_num[c].cat.codes
 
-# ── 7. Train ──────────────────────────────────────────────────────────────────
-pipeline.fit(X_train, y_train)
+gbm = GradientBoostingClassifier(
+    n_estimators=200,
+    learning_rate=0.05,
+    max_depth=4,
+    min_samples_leaf=30,
+    subsample=0.9,
+    random_state=42,
+)
+gbm.fit(X_train_num, y_train)
+proba_gbm = gbm.predict_proba(X_val_num)[:, 1]
 
-# ── 8. Threshold Optimization for F1 ─────────────────────────────────────────
-val_probs = pipeline.predict_proba(X_val)[:, 1]
+# Ensemble
+val_proba = 0.65 * proba_lgbm + 0.35 * proba_gbm
 
-best_f1        = 0.0
-best_threshold = 0.5
-
-for threshold in np.arange(0.1, 0.9, 0.01):
-    preds = (val_probs >= threshold).astype(int)
-    f1    = f1_score(y_val, preds, zero_division=0)
+# Threshold tuning
+best_thr = 0.5
+best_f1 = -1
+for thr in np.linspace(0.01, 0.99, 491):
+    preds = (val_proba >= thr).astype(int)
+    f1 = f1_score(y_val, preds, zero_division=0)
     if f1 > best_f1:
-        best_f1        = f1
-        best_threshold = threshold
+        best_f1 = f1
+        best_thr = thr
 
-print(f"Best threshold: {best_threshold:.2f}")
+# Also check LGBM-only and GBM-only thresholds in case ensemble hurts
+for name, proba in [('lgbm', proba_lgbm), ('gbm', proba_gbm)]:
+    for thr in np.linspace(0.01, 0.99, 491):
+        preds = (proba >= thr).astype(int)
+        f1 = f1_score(y_val, preds, zero_division=0)
+        if f1 > best_f1:
+            best_f1 = f1
+            best_thr = thr
+            val_proba = proba
 
-# Final prediction with best threshold
-val_preds = (val_probs >= best_threshold).astype(int)
-final_f1  = f1_score(y_val, val_preds)
+final_preds = (val_proba >= best_thr).astype(int)
 
-print(f"Validation F1 Score: {final_f1:.4f}")
+cm = confusion_matrix(y_val, final_preds)
+tn, fp, fn, tp = cm.ravel() if cm.size == 4 else (0, 0, 0, 0)
+precision = precision_score(y_val, final_preds, zero_division=0)
+recall = recall_score(y_val, final_preds, zero_division=0)
+tnr = tn / (tn + fp) if (tn + fp) > 0 else 0
+fpr = fp / (tn + fp) if (tn + fp) > 0 else 0
+f1 = f1_score(y_val, final_preds, zero_division=0)
+
+print("=" * 60)
+print("Validation Evaluation Report")
+print("=" * 60)
+print(f"Best threshold: {best_thr:.4f}")
+print(f"Confusion Matrix:")
+print(f"  TN={tn}  FP={fp}")
+print(f"  FN={fn}  TP={tp}")
+print(f"Precision:           {precision:.4f}")
+print(f"Recall (TPR):        {recall:.4f}")
+print(f"Specificity (TNR):   {tnr:.4f}")
+print(f"False Positive Rate: {fpr:.4f}")
+print()
+print(classification_report(y_val, final_preds, zero_division=0))
+print(f"Validation F1 Score: {f1}")
