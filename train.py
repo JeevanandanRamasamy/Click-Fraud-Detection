@@ -20,6 +20,7 @@ def preprocess(df):
         df['day'] = df['timestamp'].dt.day.fillna(0).astype(int)
         df['minute'] = df['timestamp'].dt.minute.fillna(0).astype(int)
         df['is_night'] = ((df['hour'] < 6) | (df['hour'] > 22)).astype(int)
+        df['is_weekend'] = (df['dayofweek'] >= 5).astype(int)
         df = df.drop(columns=['timestamp'])
     
     for a, b, name in [
@@ -27,6 +28,7 @@ def preprocess(df):
         ('keystrokes_detected', 'click_duration', 'keys_per_dur'),
         ('scroll_depth', 'click_duration', 'scroll_per_dur'),
         ('mouse_movement', 'keystrokes_detected', 'mouse_per_key'),
+        ('scroll_depth', 'mouse_movement', 'scroll_per_mouse'),
     ]:
         if a in df.columns and b in df.columns:
             df[name] = df[a].astype(float) / (df[b].astype(float) + 1e-5)
@@ -36,8 +38,10 @@ def preprocess(df):
         df['no_activity'] = ((df['mouse_movement'] == 0) & (df['keystrokes_detected'] == 0)).astype(int)
     if 'click_duration' in df.columns:
         df['very_short_click'] = (df['click_duration'].astype(float) < 0.5).astype(int)
+        df['log_click_dur'] = np.log1p(df['click_duration'].astype(float).clip(lower=0))
     if 'scroll_depth' in df.columns:
         df['no_scroll'] = (df['scroll_depth'].astype(float) == 0).astype(int)
+        df['full_scroll'] = (df['scroll_depth'].astype(float) >= 0.95).astype(int)
     return df
 
 train = preprocess(train)
@@ -49,10 +53,17 @@ group_cols = [c for c in ['ip_address', 'referrer_url', 'page_url', 'device_type
 
 for g in group_cols:
     for n in num_agg_cols:
-        agg = train.groupby(g)[n].agg(['mean', 'std', 'count']).reset_index()
-        agg.columns = [g, f'{g}_{n}_mean', f'{g}_{n}_std', f'{g}_{n}_count']
+        agg = train.groupby(g)[n].agg(['mean', 'std', 'count', 'min', 'max']).reset_index()
+        agg.columns = [g, f'{g}_{n}_mean', f'{g}_{n}_std', f'{g}_{n}_count', f'{g}_{n}_min', f'{g}_{n}_max']
         train = train.merge(agg, on=g, how='left')
         val = val.merge(agg, on=g, how='left')
+
+# Cross-group counts
+if 'ip_address' in train.columns and 'page_url' in train.columns:
+    cross = train.groupby('ip_address')['page_url'].nunique().reset_index()
+    cross.columns = ['ip_address', 'ip_unique_pages']
+    train = train.merge(cross, on='ip_address', how='left')
+    val = val.merge(cross, on='ip_address', how='left')
 
 y_train = train[TARGET].values
 y_val = val[TARGET].values
@@ -88,12 +99,14 @@ X_val = X_val.fillna(0).astype(float)
 X_val = X_val[X_train.columns]
 
 model = lgb.LGBMClassifier(
-    n_estimators=400,
-    learning_rate=0.05,
+    n_estimators=500,
+    learning_rate=0.04,
     num_leaves=63,
     max_depth=-1,
-    min_child_samples=20,
-    scale_pos_weight=4.0,
+    min_child_samples=15,
+    reg_alpha=0.1,
+    reg_lambda=0.1,
+    scale_pos_weight=3.0,
     random_state=42,
     n_jobs=-1,
     verbose=-1
