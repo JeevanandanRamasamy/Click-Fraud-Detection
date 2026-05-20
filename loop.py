@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 # Configuration
 PYTHON_EXEC = "/opt/miniconda3/envs/myenv/bin/python" 
 ITERATIONS = 10
-BEST_SCORE = 0.4087
+BEST_SCORE = 0.4094
 
 # Pricing for Claude 3.5 Sonnet
 INPUT_COST_PER_M = 3.00
@@ -25,7 +25,7 @@ def run_loop():
         system_prompt = f.read()
 
     messages = [
-        {"role": "user", "content": f"Write the next iteration of train.py to beat the current best F1 score of {BEST_SCORE}. \n\nTo push the score higher, you must focus on advanced feature engineering for behavioral data:\n1. Engineer deep interaction features (e.g., velocity, ratios like keystrokes_per_second, mouse_to_scroll_ratio).\n2. Aggressively handle the class imbalance using techniques like SMOTE, class_weight tuning, or undersampling.\n3. Drop 'ip_address', 'referrer_url', and 'page_url' entirely to avoid high-cardinality explosions.\n\nEnsure your script prints the detailed evaluation report (Precision, Recall, TNR, FPR, Confusion Matrix) before printing the final F1 score, as outlined in the rules. First, briefly explain your thought process. Then, provide the complete new script inside a single ```python code block."}
+        {"role": "user", "content": f"The current F1 score is {BEST_SCORE}. The model is failing to separate the classes because it lacks contextual signal. You must bring back the high-cardinality categorical columns to fix this.\n\nHere is your new strategy:\n1. DO NOT drop 'ip_address', 'referrer_url', or 'page_url'. Keep them.\n2. You MUST encode these high-cardinality columns using `TargetEncoder` or count/frequency encoding. Do NOT use OneHotEncoder for them, and do NOT use LightGBM's native categorical_feature argument.\n3. Engineer aggregation features (e.g., 'how many clicks came from this ip_address').\n4. Maintain a strict Precision floor during threshold tuning (Precision >= 0.40) to avoid false positive collapses.\n\nPrint the detailed evaluation report before printing the final Validation F1 Score. Output ONLY the complete Python script inside a single ```python block."}
     ]
 
     for i in range(1, ITERATIONS + 1):
@@ -33,8 +33,8 @@ def run_loop():
         
         print("🤖 Agent is thinking...")
         response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=3000, 
+            model="claude-opus-4-7",
+            max_tokens=5000,
             system=system_prompt,
             messages=messages
         )
@@ -74,7 +74,18 @@ def run_loop():
             print(f"❌ Execution failed:\n{error[:500]}...")
             print("⏪ Reverting broken code via Git...")
             subprocess.run(["git", "checkout", "train.py"], capture_output=True)
-            feedback = f"The script crashed with this error:\n{error}\nExplain why it failed, fix the error, and try again. Provide the script inside a ```python block."
+            
+            feedback = f"""
+                The script crashed with this error:
+                {error}
+
+                CRITICAL RULES FOR YOUR FIX:
+                1. DO NOT use the `categorical_feature` argument in `model.fit()`. LightGBM is crashing because pandas is secretly reverting your categorical columns back to 'object' (string) types.
+                2. Explicitly drop 'ip_address', 'referrer_url', and 'page_url'. Do not use a dynamic cardinality filter to do this; drop them by name.
+                3. You MUST explicitly encode all remaining string/object columns using `LabelEncoder` or `TargetEncoder`, and cast the entire DataFrame to float or int BEFORE passing it to LightGBM.
+
+                Output ONLY the complete Python script inside a single ```python block. DO NOT write explanations or your thought process.
+            """
         else:
             print(output.strip())
             match = re.search(r"Validation F1 Score:\s*([0-9.]+)", output)
@@ -87,15 +98,42 @@ def run_loop():
                     print("💾 Committing new high score to Git...")
                     subprocess.run(["git", "add", "train.py"], capture_output=True)
                     subprocess.run(["git", "commit", "-m", f"auto-research: improved F1 score to {score:.4f}"], capture_output=True)
+                    
                     if score >= 1.0:
                         print("\n🏆 Perfect score of 1.0 achieved! Exiting autonomous loop to prevent token waste.")
                         break
-                    feedback = f"Success! The score improved to {score}. Explain your strategy to push the score even higher and provide the new script in a ```python block."
+                    
+                    # Winning feedback with next steps
+                    feedback = f"""
+                        Success! The score improved to {score}. Here is the evaluation report: 
+                        {output}
+                        
+                        STRATEGY FOR NEXT ITERATION:
+                        1. Analyze the Confusion Matrix above. 
+                        2. If Precision is low or False Positive Rate is high, you are being too aggressive. Tune down `scale_pos_weight` or enforce a strict Precision Floor during threshold tuning.
+                        3. If Recall is low, you are missing fraud. Focus on engineering better interaction features (like velocity or ratios).
+                        4. Do not use SMOTE Drop 'ip_address', 'referrer_url', and 'page_url'.
+                        
+                        Output ONLY the complete Python script inside a single ```python block.
+                    """
                 else:
                     print(f"📉 Score dropped to {score}.")
                     print("⏪ Reverting bad iteration via Git...")
                     subprocess.run(["git", "checkout", "train.py"], capture_output=True)
-                    feedback = f"The score dropped to {score}. The current high score is still {BEST_SCORE}. Explain why that approach might have failed, adjust your strategy, and try again. Provide the script in a ```python block."
+                    
+                    # Losing feedback with critical correction instructions
+                    feedback = f"""
+                        The score dropped to {score}. The current high score to beat is still {BEST_SCORE}. 
+                        Here is why this iteration failed:
+                        {output}
+
+                        CRITICAL CORRECTION INSTRUCTIONS:
+                        1. Read your Confusion Matrix. Did you collapse into False Positives? If so, you over-weighted the positive class. Reduce `scale_pos_weight` and raise your probability threshold.
+                        2. If your Precision is below 0.40, your model is practically useless in production. You MUST add a loop that filters thresholds to ensure Precision >= 0.40 before selecting the best F1.
+                        3. Keep explicit categorical encodings (LabelEncoder/TargetEncoder). Do NOT use LightGBM's categorical_feature argument.
+
+                        Adjust your math and try again. Output ONLY the complete Python script inside a single ```python block.
+                    """
             else:
                 print("⚠️ Could not parse the F1 score.")
                 print("⏪ Reverting unparseable code via Git...")
