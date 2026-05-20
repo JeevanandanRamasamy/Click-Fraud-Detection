@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 # Configuration
 PYTHON_EXEC = "/opt/miniconda3/envs/myenv/bin/python" 
 ITERATIONS = 10
-BEST_SCORE = 0.4094
+BEST_SCORE = 0.0
 
 # Pricing for Claude 3.5 Sonnet
 INPUT_COST_PER_M = 3.00
@@ -24,9 +24,32 @@ def run_loop():
     with open("program.md", "r") as f:
         system_prompt = f.read()
 
-    messages = [
-        {"role": "user", "content": f"The current F1 score is {BEST_SCORE}. The model is failing to separate the classes because it lacks contextual signal. You must bring back the high-cardinality categorical columns to fix this.\n\nHere is your new strategy:\n1. DO NOT drop 'ip_address', 'referrer_url', or 'page_url'. Keep them.\n2. You MUST encode these high-cardinality columns using `TargetEncoder` or count/frequency encoding. Do NOT use OneHotEncoder for them, and do NOT use LightGBM's native categorical_feature argument.\n3. Engineer aggregation features (e.g., 'how many clicks came from this ip_address').\n4. Maintain a strict Precision floor during threshold tuning (Precision >= 0.40) to avoid false positive collapses.\n\nPrint the detailed evaluation report before printing the final Validation F1 Score. Output ONLY the complete Python script inside a single ```python block."}
-    ]
+        messages = [
+        {"role": "user", "content": f"""
+            The current Validation Score is {BEST_SCORE}. We are no longer using F1 Score. You are being graded on a custom Cost-Matrix metric that heavily penalizes False Positives.
+
+            Here is the exact scoring logic you MUST implement for your threshold tuning loop:
+            ```python
+            W_TN = 1.0  # Reward for keeping a real user
+            W_TP = 0.5  # Reward for catching a bot
+            W_FP = 2.0  # Big penalty for flagging a real user
+            W_FN = 1.0  # Penalty for missing a bot
+
+            # Inside your threshold sweep (0.1 to 0.9):
+            # tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+            # utility = (W_TN * tn) + (W_TP * tp) - (W_FP * fp) - (W_FN * fn)
+            # max_possible_utility = (W_TN * (tn + fp)) + (W_TP * (tp + fn))
+            # custom_score = max(0.0, utility / max_possible_utility)
+            ```
+
+            Your goal is to find the threshold that maximizes custom_score.
+            CRITICAL ML RULES:
+                1.	DO NOT drop 'ip_address', 'referrer_url', or 'page_url'.
+                2.	You MUST encode these high-cardinality columns using TargetEncoder or count/frequency encoding.
+                3.	DO NOT use LightGBM's native categorical_feature argument and DO NOT use OneHotEncoder. Explicitly convert them to numerics.
+                4.	Keep your advanced behavioral ratio features.
+            Print the detailed evaluation report (Precision, Recall, TNR, FPR, Confusion Matrix), and end the script by printing exactly: "Validation Score: [score]". Output ONLY the complete Python script inside a single ```python block. Do not write any explanations.
+        """}]
 
     for i in range(1, ITERATIONS + 1):
         print(f"\n{'='*50}\n--- Starting Iteration {i}/{ITERATIONS} ---\n{'='*50}")
@@ -81,14 +104,14 @@ def run_loop():
 
                 CRITICAL RULES FOR YOUR FIX:
                 1. DO NOT use the `categorical_feature` argument in `model.fit()`. LightGBM is crashing because pandas is secretly reverting your categorical columns back to 'object' (string) types.
-                2. Explicitly drop 'ip_address', 'referrer_url', and 'page_url'. Do not use a dynamic cardinality filter to do this; drop them by name.
+                2. DO NOT drop 'ip_address', 'referrer_url', or 'page_url'. Use TargetEncoder.
                 3. You MUST explicitly encode all remaining string/object columns using `LabelEncoder` or `TargetEncoder`, and cast the entire DataFrame to float or int BEFORE passing it to LightGBM.
 
                 Output ONLY the complete Python script inside a single ```python block. DO NOT write explanations or your thought process.
             """
         else:
             print(output.strip())
-            match = re.search(r"Validation F1 Score:\s*([0-9.]+)", output)
+            match = re.search(r"Validation Score:\s*([0-9.]+)", output)
             
             if match:
                 score = float(match.group(1))
@@ -97,7 +120,7 @@ def run_loop():
                     BEST_SCORE = score
                     print("💾 Committing new high score to Git...")
                     subprocess.run(["git", "add", "train.py"], capture_output=True)
-                    subprocess.run(["git", "commit", "-m", f"auto-research: improved F1 score to {score:.4f}"], capture_output=True)
+                    subprocess.run(["git", "commit", "-m", f"auto-research: improved score to {score:.4f}"], capture_output=True)
                     
                     if score >= 1.0:
                         print("\n🏆 Perfect score of 1.0 achieved! Exiting autonomous loop to prevent token waste.")
@@ -112,7 +135,7 @@ def run_loop():
                         1. Analyze the Confusion Matrix above. 
                         2. If Precision is low or False Positive Rate is high, you are being too aggressive. Tune down `scale_pos_weight` or enforce a strict Precision Floor during threshold tuning.
                         3. If Recall is low, you are missing fraud. Focus on engineering better interaction features (like velocity or ratios).
-                        4. Do not use SMOTE Drop 'ip_address', 'referrer_url', and 'page_url'.
+                        4. Do not use SMOTE. Do not drop 'ip_address', 'referrer_url', or 'page_url'.
                         
                         Output ONLY the complete Python script inside a single ```python block.
                     """
@@ -129,16 +152,16 @@ def run_loop():
 
                         CRITICAL CORRECTION INSTRUCTIONS:
                         1. Read your Confusion Matrix. Did you collapse into False Positives? If so, you over-weighted the positive class. Reduce `scale_pos_weight` and raise your probability threshold.
-                        2. If your Precision is below 0.40, your model is practically useless in production. You MUST add a loop that filters thresholds to ensure Precision >= 0.40 before selecting the best F1.
+                        2. If your Precision is below 0.40, your model is practically useless in production. You MUST add a loop that filters thresholds to ensure Precision >= 0.40 before selecting the best score.
                         3. Keep explicit categorical encodings (LabelEncoder/TargetEncoder). Do NOT use LightGBM's categorical_feature argument.
 
                         Adjust your math and try again. Output ONLY the complete Python script inside a single ```python block.
                     """
             else:
-                print("⚠️ Could not parse the F1 score.")
+                print("⚠️ Could not parse the score.")
                 print("⏪ Reverting unparseable code via Git...")
                 subprocess.run(["git", "checkout", "train.py"], capture_output=True)
-                feedback = f"The script ran but did not print 'Validation F1 Score: [score]'. Here was the output:\n{output}\nFix the print statement. Provide the script in a ```python block."
+                feedback = f"The script ran but did not print 'Validation Score: [score]'. Here was the output:\n{output}\nFix the print statement. Provide the script in a ```python block."
         
         print(f"\n📊 Tokens: {in_tokens/1000:.1f}k sent, {out_tokens} received. Cost: ${msg_cost:.4f} message, ${session_cost:.4f} session.")
         
