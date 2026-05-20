@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 # Configuration
 PYTHON_EXEC = "/opt/miniconda3/envs/myenv/bin/python" 
 ITERATIONS = 10
-BEST_SCORE = 0.0
+BEST_SCORE = 0.223
 
 # Pricing for Claude 3.5 Sonnet
 INPUT_COST_PER_M = 3.00
@@ -31,15 +31,21 @@ def run_loop():
             Here is the exact scoring logic you MUST implement for your threshold tuning loop:
             ```python
             W_TN = 1.0  # Reward for keeping a real user
-            W_TP = 0.5  # Reward for catching a bot
-            W_FP = 2.0  # Big penalty for flagging a real user
+            W_TP = 5.0  # Reward for catching a bot
+            W_FP = 5.0  # Massive penalty for flagging a real user
             W_FN = 1.0  # Penalty for missing a bot
 
             # Inside your threshold sweep (0.1 to 0.9):
             # tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
-            # utility = (W_TN * tn) + (W_TP * tp) - (W_FP * fp) - (W_FN * fn)
-            # max_possible_utility = (W_TN * (tn + fp)) + (W_TP * (tp + fn))
-            # custom_score = max(0.0, utility / max_possible_utility)
+            
+            # --- ANTI-QUIET-QUITTING LOCK ---
+            # If the model catches 0 bots, it fails completely.
+            # if tp == 0:
+            #     custom_score = 0.0
+            # else:
+            #     utility = (W_TN * tn) + (W_TP * tp) - (W_FP * fp) - (W_FN * fn)
+            #     max_possible_utility = (W_TN * (tn + fp)) + (W_TP * (tp + fn))
+            #     custom_score = max(0.0, utility / max_possible_utility)
             ```
 
             Your goal is to find the threshold that maximizes custom_score.
@@ -48,6 +54,8 @@ def run_loop():
                 2.	You MUST encode these high-cardinality columns using TargetEncoder or count/frequency encoding.
                 3.	DO NOT use LightGBM's native categorical_feature argument and DO NOT use OneHotEncoder. Explicitly convert them to numerics.
                 4.	Keep your advanced behavioral ratio features.
+                5. Restrict your threshold tuning sweep strictly between 0.10 and 0.90. Do not allow thresholds above 0.90.
+                6. Your probabilities are too low, causing the model to guess all 0s. You MUST aggressively use class balancing (e.g., scale_pos_weight = 3.0 or 4.0) so your predicted probabilities actually reach high values.
             Print the detailed evaluation report (Precision, Recall, TNR, FPR, Confusion Matrix), and end the script by printing exactly: "Validation Score: [score]". Output ONLY the complete Python script inside a single ```python block. Do not write any explanations.
         """}]
 
@@ -150,12 +158,12 @@ def run_loop():
                         Here is why this iteration failed:
                         {output}
 
-                        CRITICAL CORRECTION INSTRUCTIONS:
-                        1. Read your Confusion Matrix. Did you collapse into False Positives? If so, you over-weighted the positive class. Reduce `scale_pos_weight` and raise your probability threshold.
-                        2. If your Precision is below 0.40, your model is practically useless in production. You MUST add a loop that filters thresholds to ensure Precision >= 0.40 before selecting the best score.
-                        3. Keep explicit categorical encodings (LabelEncoder/TargetEncoder). Do NOT use LightGBM's categorical_feature argument.
+                        CRITICAL ML CORRECTION INSTRUCTIONS:
+                        1. You are doing the bare minimum (catching 1 or 2 bots) because your features lack separation. You MUST engineer GroupBy aggregations. For example, group by `ip_address` or `device_ip_reputation` and calculate the `mean` and `std` of `click_duration` and `keystrokes_detected`. Bots have low variance; humans have high variance.
+                        2. Switch your algorithm from LightGBM to `CatBoostClassifier`. CatBoost natively handles high-cardinality categories brilliantly. Pass your categorical column names directly into CatBoost's `cat_features` argument. You no longer need TargetEncoder.
+                        3. Keep the Custom Score math and the `tp == 0` lock exactly as they are.
 
-                        Adjust your math and try again. Output ONLY the complete Python script inside a single ```python block.
+                        Output ONLY the complete Python script inside a single ```python block. Do not write any introductory text.
                     """
             else:
                 print("⚠️ Could not parse the score.")
