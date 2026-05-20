@@ -18,6 +18,8 @@ def preprocess(df):
         df['hour'] = df['timestamp'].dt.hour.fillna(0).astype(int)
         df['dayofweek'] = df['timestamp'].dt.dayofweek.fillna(0).astype(int)
         df['day'] = df['timestamp'].dt.day.fillna(0).astype(int)
+        df['minute'] = df['timestamp'].dt.minute.fillna(0).astype(int)
+        df['is_night'] = ((df['hour'] < 6) | (df['hour'] > 22)).astype(int)
         df = df.drop(columns=['timestamp'])
     
     for a, b, name in [
@@ -31,11 +33,26 @@ def preprocess(df):
     
     if 'mouse_movement' in df.columns and 'keystrokes_detected' in df.columns:
         df['total_activity'] = df['mouse_movement'].astype(float) + df['keystrokes_detected'].astype(float)
-    
+        df['no_activity'] = ((df['mouse_movement'] == 0) & (df['keystrokes_detected'] == 0)).astype(int)
+    if 'click_duration' in df.columns:
+        df['very_short_click'] = (df['click_duration'].astype(float) < 0.5).astype(int)
+    if 'scroll_depth' in df.columns:
+        df['no_scroll'] = (df['scroll_depth'].astype(float) == 0).astype(int)
     return df
 
 train = preprocess(train)
 val = preprocess(val)
+
+# GroupBy aggregations from train only
+num_agg_cols = [c for c in ['click_duration', 'scroll_depth', 'mouse_movement', 'keystrokes_detected'] if c in train.columns]
+group_cols = [c for c in ['ip_address', 'referrer_url', 'page_url', 'device_type', 'browser'] if c in train.columns]
+
+for g in group_cols:
+    for n in num_agg_cols:
+        agg = train.groupby(g)[n].agg(['mean', 'std', 'count']).reset_index()
+        agg.columns = [g, f'{g}_{n}_mean', f'{g}_{n}_std', f'{g}_{n}_count']
+        train = train.merge(agg, on=g, how='left')
+        val = val.merge(agg, on=g, how='left')
 
 y_train = train[TARGET].values
 y_val = val[TARGET].values
@@ -44,19 +61,17 @@ X_val = val.drop(columns=[TARGET])
 
 cat_cols = [c for c in X_train.columns if X_train[c].dtype == 'object']
 
-# Frequency encoding as additional features for high-cardinality
-high_card = [c for c in cat_cols if X_train[c].nunique() > 50]
-for c in high_card:
+# Frequency encoding features
+for c in cat_cols:
     freq = X_train[c].value_counts().to_dict()
     X_train[c + '_freq'] = X_train[c].map(freq).fillna(0).astype(float)
     X_val[c + '_freq'] = X_val[c].map(freq).fillna(0).astype(float)
 
-# Fill NaN in categorical columns
 for c in cat_cols:
     X_train[c] = X_train[c].fillna('missing').astype(str)
     X_val[c] = X_val[c].fillna('missing').astype(str)
 
-# Target encode each categorical column individually
+# Target encode
 for c in cat_cols:
     te = TargetEncoder(smooth='auto', target_type='binary', random_state=42, cv=5)
     enc_train = te.fit_transform(X_train[[c]], y_train)
@@ -64,19 +79,16 @@ for c in cat_cols:
     X_train[c] = enc_train[:, 0].astype(float)
     X_val[c] = enc_val[:, 0].astype(float)
 
-# Ensure all columns numeric
 for c in X_train.columns:
     X_train[c] = pd.to_numeric(X_train[c], errors='coerce')
     X_val[c] = pd.to_numeric(X_val[c], errors='coerce')
 
 X_train = X_train.fillna(0).astype(float)
 X_val = X_val.fillna(0).astype(float)
-
-# Align columns
 X_val = X_val[X_train.columns]
 
 model = lgb.LGBMClassifier(
-    n_estimators=500,
+    n_estimators=400,
     learning_rate=0.05,
     num_leaves=63,
     max_depth=-1,
@@ -98,7 +110,7 @@ best_score = -1
 best_thr = 0.5
 best_cm = None
 
-for thr in np.arange(0.10, 0.9001, 0.01):
+for thr in np.arange(0.10, 0.9001, 0.005):
     pred = (probs >= thr).astype(int)
     cm = confusion_matrix(y_val, pred, labels=[0, 1])
     tn, fp, fn, tp = cm.ravel()
